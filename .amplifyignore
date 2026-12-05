@@ -1,0 +1,12 @@
+.env*
+.secrets/
+.aws/
+*.pem
+*.key
+.next/
+.next-dev/
+*.tsbuildinfo
+test-results/
+playwright-report/
+test/
+scripts/

@@ -2,7 +2,7 @@
 
 Find which AWS services drove your bill, drill into the usage behind each charge, and ask Amazon Ergo to explain the results. Built for the TrainWithShubham FinOps tutorial with Next.js, AWS Cost Explorer, Amazon Bedrock, and AWS Amplify.
 
-[Run locally](#run-locally) · [Walk through October](#walk-through-october) · [Connect your AWS account](#connect-your-aws-account) · [Deploy to Amplify](#deploy-to-amplify)
+[Run locally](#run-locally) · [Walk through October](#walk-through-october) · [Connect your AWS account](#connect-your-aws-account) · [Deploy to Amplify](#deploy-to-amplify) · [FinOps best practices](BEST_PRACTICES.md)
 
 ![Paisa Vasool AI showing an October 2026 sample report and the Ask AI response. The sample total is $455.04 and CloudWatch is the largest charge at $167.80.](docs/images/october-ask-ai.png)
 
@@ -137,6 +137,10 @@ flowchart TD
 ```
 
 The server selects the billing scope and validates requests. Direct reports and the AI tool use the same five-minute, per-instance cache. A live AI request can make up to two model calls and one billing tool call. When the model returns an explanation without a verified report, the app directs the user back to **Show breakdown**.
+
+## Build from this repo
+
+Keep [BEST_PRACTICES.md](BEST_PRACTICES.md) and the [agent instructions](AGENTS.md) at your project root when using this repo as a template. `CLAUDE.md` imports the same instructions for Claude Code. The guide covers billing accuracy, tagging, optimization, AWS permissions, and AI request costs.
 
 ## Run the checks
 

@@ -77,18 +77,20 @@ This creates a Git-ignored `.env.local` with a generated demo passphrase and a s
 
 ### 3. Turn on live Ask AI
 
+**No Bedrock API key is needed.** The server uses your AWS CLI profile when you run locally and the app's IAM execution role on Amplify.
+
 Create a [Bedrock Guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html) in the Region you plan to use and publish a version. Add its ID and numeric version to `.env.local`, then restart the server.
 
 | Setting | Value |
 | --- | --- |
-| `AWS_BEDROCK_REGION` | Bedrock source Region. Defaults to `us-east-2`. |
-| `BEDROCK_MODEL_ID` | Defaults to `global.amazon.ergo-1.0`. |
+| `AWS_BEDROCK_REGION` | The Region the app sends Bedrock requests to. Defaults to US East (Ohio), `us-east-2`. |
+| `BEDROCK_MODEL_ID` | Defaults to `global.amazon.ergo-1.0`, the global inference profile for Amazon Ergo. |
 | `BEDROCK_GUARDRAIL_ID` | Your guardrail ID. |
 | `BEDROCK_GUARDRAIL_VERSION` | Published numeric guardrail version. |
 | `COST_EXPLORER_METRIC` | Defaults to `UnblendedCost`. Also supports `NetUnblendedCost`. |
 | `COST_EXPLORER_BILLING_VIEW_ARN` | Optional custom billing view. Leave blank to use the primary view. |
 
-The AWS identity also needs `bedrock:InvokeModel` for the inference profile and its routed model resources, and `bedrock:ApplyGuardrail` for your guardrail. Live Cost Explorer and Bedrock requests can incur charges. [Bedrock inference permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html) · [Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/)
+The default request starts in Ohio. The global profile lets Bedrock process inference in another supported Region. The AWS identity needs `bedrock:InvokeModel` for the inference profile and its routed model resources, and `bedrock:ApplyGuardrail` for your guardrail. Live Cost Explorer and Bedrock requests can incur charges. [Bedrock inference permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html) · [Cost Explorer pricing](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/)
 
 ## Deploy to Amplify
 

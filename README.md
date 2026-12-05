@@ -84,7 +84,7 @@ Create a [Bedrock Guardrail](https://docs.aws.amazon.com/bedrock/latest/userguid
 | Setting | Value |
 | --- | --- |
 | `AWS_BEDROCK_REGION` | The Region the app sends Bedrock requests to. Defaults to US East (Ohio), `us-east-2`. |
-| `BEDROCK_MODEL_ID` | Defaults to `global.amazon.ergo-1.0`, the global inference profile for Amazon Ergo. |
+| `BEDROCK_MODEL_ID` | Defaults to `global.amazon.ergo-1.0`, the global inference profile for Amazon Ergo. Use `us.amazon.ergo-1.0` to keep inference within US Regions. |
 | `BEDROCK_GUARDRAIL_ID` | Your guardrail ID. |
 | `BEDROCK_GUARDRAIL_VERSION` | Published numeric guardrail version. |
 | `COST_EXPLORER_METRIC` | Defaults to `UnblendedCost`. Also supports `NetUnblendedCost`. |

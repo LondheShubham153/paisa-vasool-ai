@@ -1,9 +1,10 @@
 import { CostExplorerClient, GetCostAndUsageCommand, type Expression, type GetCostAndUsageResponse } from "@aws-sdk/client-cost-explorer";
-import type { ChargeBasis, CostMetric, CostQuery, CostReport, Month } from "./types";
+import type { ChargeBasis, CostMetric, CostQuery, CostReport, CostRow, Month } from "./types";
 
 const client = new CostExplorerClient({ region: "us-east-1", maxAttempts: 1 });
 const PAGE_LIMIT = 4;
-const ROW_LIMIT = 6;
+const ROW_LIMIT = 8;
+const GROUP_KEYS = { service: "SERVICE", usage_type: "USAGE_TYPE", charge_type: "RECORD_TYPE" } as const;
 const TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 48;
 
@@ -98,6 +99,7 @@ export function combineReport(
   basis: ChargeBasis = "all",
 ): CostReport {
   const byLabel = new Map<string, number>();
+  const quantities = new Map<string, { quantity: number; unit: string } | null>();
   const currencies = new Set<string>();
   let estimated = false;
 
@@ -112,14 +114,36 @@ export function combineReport(
         if (!Number.isFinite(amount)) throw new Error("The billing API returned an invalid cost.");
         if (value.Unit) currencies.add(value.Unit);
         byLabel.set(label, (byLabel.get(label) ?? 0) + amount);
+
+        const used = group.Metrics?.UsageQuantity;
+        const quantity = Number(used?.Amount);
+        if (query.group === "usage_type" && used?.Amount !== undefined && Number.isFinite(quantity)) {
+          const unit = used.Unit ?? "";
+          const seen = quantities.get(label);
+          if (seen === undefined) quantities.set(label, { quantity, unit });
+          else if (seen && seen.unit === unit) seen.quantity += quantity;
+          else quantities.set(label, null); // mixed units: show no quantity rather than a wrong one
+        }
       }
     }
   }
   if (currencies.size > 1) throw new Error("The billing response contained multiple currencies.");
-  const entries = [...byLabel].map(([label, amount]) => ({ label, amount }));
-  const rows = entries.filter(({ amount }) => amount > 0).sort((a, b) => b.amount - a.amount).slice(0, ROW_LIMIT);
+  const entries: CostRow[] = [...byLabel].map(([label, amount]) => {
+    const used = quantities.get(label);
+    return used ? { label, amount, quantity: used.quantity, unit: used.unit } : { label, amount };
+  });
+  const positive = entries.filter(({ amount }) => amount > 0).sort((a, b) => b.amount - a.amount);
+  const adjustments = entries.filter(({ amount }) => amount < 0).sort((a, b) => a.amount - b.amount);
+  let rows = positive;
+  if (positive.length > ROW_LIMIT) {
+    const rest = positive.slice(ROW_LIMIT - 1);
+    const noun = query.group === "service" ? "services" : query.group === "usage_type" ? "usage types" : "charge types";
+    rows = [...positive.slice(0, ROW_LIMIT - 1),
+      { label: `Other (${rest.length} ${noun})`, amount: rest.reduce((sum, row) => sum + row.amount, 0), aggregate: true }];
+  }
+  // Total comes from every returned line, aggregated before any rounding for display.
   const total = entries.reduce((sum, row) => sum + row.amount, 0);
-  return { month, metric, basis, currency: [...currencies][0] ?? "USD", query, rows, total, estimated, scope: process.env.COST_EXPLORER_BILLING_VIEW_ARN ? "custom" : "primary" };
+  return { month, metric, basis, currency: [...currencies][0] ?? "USD", query, rows, adjustments, total, estimated, scope: process.env.COST_EXPLORER_BILLING_VIEW_ARN ? "custom" : "primary" };
 }
 
 async function fetchReport(query: CostQuery, month: Month, metric: CostMetric, signal: AbortSignal, basis: ChargeBasis, billingViewArn?: string) {
@@ -128,8 +152,8 @@ async function fetchReport(query: CostQuery, month: Month, metric: CostMetric, s
     const page = await client.send(new GetCostAndUsageCommand({
       TimePeriod: { Start: month.start, End: month.end },
       Granularity: "MONTHLY",
-      Metrics: [metric],
-      GroupBy: [{ Type: "DIMENSION", Key: query.group === "service" ? "SERVICE" : "USAGE_TYPE" }],
+      Metrics: query.group === "usage_type" ? [metric, "UsageQuantity"] : [metric],
+      GroupBy: [{ Type: "DIMENSION", Key: GROUP_KEYS[query.group] }],
       BillingViewArn: billingViewArn,
       Filter: costFilter(query, basis),
       NextPageToken: pages.at(-1)?.NextPageToken,

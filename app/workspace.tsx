@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { TOP_QUESTION } from "../lib/prompt";
-import type { Answer, BillingMode, ChargeBasis, CostReport, Month, ReportRequest } from "../lib/types";
+import type { Answer, BillingMode, ChargeBasis, CostReport, CostRow, Month, ReportRequest } from "../lib/types";
 
 const metricLabels = { UnblendedCost: "Unblended cost", NetUnblendedCost: "Net unblended cost" };
 const basisLabels = { all: "All charge types", usage: "Usage only" };
@@ -21,11 +21,31 @@ function money(value: number, currency: string) {
   return new Intl.NumberFormat("en-US", { style: "currency", currency, currencyDisplay: "narrowSymbol" }).format(value);
 }
 
+function quantity(row: CostRow) {
+  if (row.quantity === undefined) return "";
+  return `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(row.quantity)} ${row.unit ?? ""}`.trim();
+}
+
 type Request = ReportRequest | { question: string; month: string; basis: ChargeBasis };
 
+function Breakdown({ report }: { report: CostReport }) {
+  const lines = [...report.rows, ...report.adjustments];
+  return (
+    <div className="adjustments" aria-label="Charge types">
+      <h3>By charge type</h3>
+      <ul>
+        {lines.map((row) => (
+          <li key={row.label}><span>{row.label}</span><span className="row-amount">{money(row.amount, report.currency)}</span></li>
+        ))}
+        <li className="net"><span>Net total</span><span className="row-amount">{money(report.total, report.currency)}</span></li>
+      </ul>
+    </div>
+  );
+}
+
 function Report({
-  report, onRun, busy,
-}: { report: CostReport; onRun: (request: ReportRequest) => void; busy: boolean }) {
+  report, breakdown, onRun, busy,
+}: { report: CostReport; breakdown?: CostReport; onRun: (request: ReportRequest) => void; busy: boolean }) {
   const [copied, setCopied] = useState("");
   const top = report.rows[0];
   const max = top?.amount ?? 1;
@@ -74,19 +94,31 @@ function Report({
         <ol className="ranked">
           {report.rows.map((row) => (
             <li key={row.label}>
-              {!usage && row.label !== "Tax" ? (
+              {!usage && !row.aggregate && row.label !== "Tax" ? (
                 <button type="button" className="row-button" disabled={busy}
                   aria-label={`View usage types for ${displayName(row.label)}`}
                   onClick={() => onRun({ month: report.month.start, service: row.label, basis: report.basis })}>
                   {displayName(row.label)} <span aria-hidden="true">↗</span>
                 </button>
               ) : <span>{displayName(row.label)}</span>}
-              <span className="row-amount">{money(row.amount, report.currency)}</span>
+              <span className="row-amount">{quantity(row) && <>{quantity(row)} · </>}{money(row.amount, report.currency)}</span>
               <div className="bar" aria-hidden="true"><span style={{ width: `${row.amount / max * 100}%` }} /></div>
             </li>
           ))}
         </ol>
       ) : <p className="muted">AWS returned no positive charges for this selection.</p>}
+      {report.adjustments.length > 0 && (
+        <div className="adjustments">
+          <h3>Credits and adjustments</h3>
+          <ul>
+            {report.adjustments.map((row) => (
+              <li key={row.label}><span>{displayName(row.label)}</span><span className="row-amount">{money(row.amount, report.currency)}</span></li>
+            ))}
+          </ul>
+          <p className="muted small">Charges above plus these adjustments add up to the {money(report.total, report.currency)} total.</p>
+        </div>
+      )}
+      {breakdown && <Breakdown report={breakdown} />}
       <div className="report-meta">
         <p>{scopeLabels[report.scope]} · {metricLabels[report.metric]} · {report.currency}
           {report.estimated ? " · Estimated by AWS" : ""} · {basisLabels[report.basis]}</p>
@@ -105,7 +137,7 @@ function Trace({ trace }: { trace: Answer["trace"] }) {
   const assistant = trace.source === "assistant";
   const cache = { hit: "Hit", miss: "Miss", shared: "Shared request", unused: "—" };
   const provider = trace.mode === "fixture" ? "Sample data" : assistant
-    ? trace.model === "global.amazon.ergo-1.0" ? "Amazon Ergo" : trace.model || "Sample data"
+    ? /^(?:global|us)\.amazon\.ergo-1\.0$/.test(trace.model) ? "Amazon Ergo" : trace.model || "Sample data"
     : "Cost Explorer report";
   return (
     <details className="trace" open>
@@ -139,6 +171,7 @@ export function Workspace({
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState<Answer>();
   const [report, setReport] = useState<CostReport>();
+  const [breakdown, setBreakdown] = useState<CostReport>();
   const [answerQuestion, setAnswerQuestion] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
@@ -167,6 +200,7 @@ export function Workspace({
       setShowPassphrase(false);
       setAnswer(undefined);
       setReport(undefined);
+      setBreakdown(undefined);
       setAnswerQuestion("");
       setQuestion("");
       setLastRequest(undefined);
@@ -194,6 +228,7 @@ export function Workspace({
         setSignedIn(false);
         setAnswer(undefined);
         setReport(undefined);
+        setBreakdown(undefined);
         setAnswerQuestion("");
       }
       if (!response.ok) throw new Error(data.error);
@@ -202,6 +237,7 @@ export function Workspace({
       setAnswerQuestion(ai ? request.question : "");
       if (next.report) {
         setReport(next.report);
+        setBreakdown(next.breakdown);
         setSelectedMonth(next.report.month.start);
         setBasis(next.report.basis);
       }
@@ -278,7 +314,7 @@ export function Workspace({
                 {report
                   ? <>
                       {answer && !answer.report && <p className="muted small">Showing the previous report.</p>}
-                      <Report key={`${report.month.start}/${JSON.stringify(report.query)}/${report.basis}`} report={report}
+                      <Report key={`${report.month.start}/${JSON.stringify(report.query)}/${report.basis}`} report={report} breakdown={breakdown}
                         onRun={(req) => void submit(req)} busy={Boolean(pending)} />
                     </>
                   : <div className="empty">

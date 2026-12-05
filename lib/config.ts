@@ -23,3 +23,8 @@ export function liveConfig() {
     guardrailVersion,
   };
 }
+
+/** Amazon Ergo through the global or the US inference profile; both are priced and labelled alike. */
+export function isErgo(modelId: string): boolean {
+  return /^(?:global|us)\.amazon\.ergo-1\.0$/.test(modelId);
+}

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { CostExplorerClient, type GetCostAndUsageResponse } from "@aws-sdk/client-cost-explorer";
+import { directReport } from "../lib/agent";
 import { checkPassphrase, isAuthorized, signSession } from "../lib/auth";
 import { availableMonths, closedMonth, combineReport, costFilter, parseCompletedMonth, parseCostQuery, resolveBillingMonth } from "../lib/cost-report";
 
@@ -80,4 +82,124 @@ test("demo sign-in and signed session are closed on bad credentials or expiry", 
   assert(!checkPassphrase("short", "short"));
   assert(checkPassphrase(secret, secret));
   assert(!checkPassphrase("b".repeat(48), secret));
+});
+
+const OCT = { start: "2026-10-01", end: "2026-11-01" };
+const sum = (rows: { amount: number }[]) => rows.reduce((total, row) => total + row.amount, 0);
+const line = (label: string, amount: number, quantity?: { amount: number; unit: string }) => ({
+  Keys: [label],
+  Metrics: {
+    UnblendedCost: { Amount: String(amount), Unit: "USD" },
+    ...(quantity ? { UsageQuantity: { Amount: String(quantity.amount), Unit: quantity.unit } } : {}),
+  },
+});
+
+test("more than the row limit folds the smallest charges into one Other row and still reconciles", () => {
+  // Eleven services with positive usage charges (fictional amounts).
+  const services = [88.4, 61.25, 19.8, 14.1, 9.95, 7.6, 5.35, 0.55, 0.3, 0.2, 0.05];
+  const report = combineReport([{ ResultsByTime: [{ Groups: services.map((amount, i) => line(`Service ${i}`, amount)) }] }],
+    OCT, "UnblendedCost", { group: "service" }, "usage");
+  assert.equal(report.rows.length, 8);
+  const other = report.rows.at(-1)!;
+  assert.equal(other.aggregate, true);
+  assert.equal(other.label, "Other (4 services)");
+  assert(Math.abs(other.amount - (0.55 + 0.3 + 0.2 + 0.05)) < 1e-9);
+  assert(report.rows.slice(0, -1).every((row) => !row.aggregate));
+  assert(Math.abs(report.total - 207.55) < 1e-9);
+  assert(Math.abs(sum(report.rows) + sum(report.adjustments) - report.total) < 1e-9);
+});
+
+test("credits and other negative lines go to adjustments so rows plus adjustments equal the total", () => {
+  const report = combineReport([{ ResultsByTime: [{ Groups: [
+    line("EC2", 100), line("Tax", 4.18), line("Credit", -170), line("Refund", -1.5), line("Free", 0),
+  ] }] }], OCT, "UnblendedCost", { group: "charge_type" });
+  assert.deepEqual(report.rows.map((row) => row.label), ["EC2", "Tax"]);
+  assert.deepEqual(report.adjustments, [{ label: "Credit", amount: -170 }, { label: "Refund", amount: -1.5 }]);
+  assert(Math.abs(report.total - (100 + 4.18 - 170 - 1.5)) < 1e-9);
+  assert(Math.abs(sum(report.rows) + sum(report.adjustments) - report.total) < 1e-9);
+});
+
+test("usage quantities are summed per usage type within one unit and dropped when units differ", () => {
+  const report = combineReport([
+    { ResultsByTime: [{ Groups: [line("BoxUsage", 10, { amount: 100, unit: "Hrs" }), line("Mixed", 5, { amount: 1, unit: "GB" })] }] },
+    { ResultsByTime: [{ Groups: [line("BoxUsage", 5, { amount: 50.5, unit: "Hrs" }), line("Mixed", 5, { amount: 2, unit: "Hrs" })] }] },
+  ], OCT, "UnblendedCost", { group: "usage_type", service: "Amazon EC2" });
+  const box = report.rows.find((row) => row.label === "BoxUsage")!;
+  assert.deepEqual([box.quantity, box.unit, box.amount], [150.5, "Hrs", 15]);
+  const mixed = report.rows.find((row) => row.label === "Mixed")!;
+  assert.equal(mixed.quantity, undefined);
+  // Quantities are only read for usage-type reports.
+  const service = combineReport([{ ResultsByTime: [{ Groups: [line("EC2", 1, { amount: 9, unit: "Hrs" })] }] }],
+    OCT, "UnblendedCost", { group: "service" });
+  assert.equal(service.rows[0].quantity, undefined);
+});
+
+test("charge-type reports apply only the charge filter the caller asked for", () => {
+  assert.equal(costFilter({ group: "charge_type" }, "all"), undefined);
+});
+
+test("sample mode keeps the documented totals and reconciles through the live report code", async () => {
+  const usage = await directReport(OCT, { group: "service" }, "usage");
+  const all = await directReport(OCT, { group: "service" }, "all");
+  assert.equal(usage.report!.scope, "sample");
+  assert(Math.abs(usage.report!.total - 737.11) < 1e-9);
+  assert(Math.abs(all.report!.total - 455.04) < 1e-9);
+  for (const answer of [usage, all]) {
+    const { report, breakdown } = answer;
+    assert(Math.abs(sum(report!.rows) + sum(report!.adjustments) - report!.total) < 1e-9);
+    // The charge-type view explains the gap: Usage less Credit equals the all-charges total.
+    assert(Math.abs(breakdown!.total - 455.04) < 1e-9);
+    assert.deepEqual(breakdown!.rows.map((row) => row.label), ["Usage"]);
+    assert.deepEqual(breakdown!.adjustments.map((row) => row.label), ["Credit"]);
+  }
+  const drill = await directReport(OCT, { group: "usage_type", service: "AmazonCloudWatch" }, "all");
+  assert.equal(drill.breakdown, undefined);
+  assert.deepEqual(drill.report!.rows.map((row) => [row.label, row.quantity, row.unit]),
+    [["DataProcessing-Bytes", 204.6, "GB"], ["TimedStorage-ByteHrs", 131, "GB-Mo"]]);
+});
+
+test("live report fetches the service view and the charge-type view and counts both requests", async (t) => {
+  const previous = process.env.BILLING_MODE;
+  process.env.BILLING_MODE = "live";
+  t.after(() => { if (previous === undefined) delete process.env.BILLING_MODE; else process.env.BILLING_MODE = previous; });
+  const month = { start: "2026-09-01", end: "2026-10-01" };
+  const groupKeys: string[] = [];
+  t.mock.method(CostExplorerClient.prototype, "send", async (command: { input: { GroupBy: { Key: string }[] } }) => {
+    const key = command.input.GroupBy[0].Key;
+    groupKeys.push(key);
+    const response: GetCostAndUsageResponse = { ResultsByTime: [{ Groups: key === "RECORD_TYPE"
+      ? [line("Usage", 200), line("Credit", -150), line("Tax", 5)]
+      : [line("EC2", 120), line("EKS", 80)] }] };
+    return response;
+  });
+  const answer = await directReport(month, { group: "service" }, "usage");
+  assert.deepEqual(groupKeys, ["SERVICE", "RECORD_TYPE"]);
+  assert.equal(answer.trace.costExplorerRequests, 2);
+  assert.equal(answer.trace.estimatedCostUsd, 0.02);
+  assert(Math.abs(answer.breakdown!.total - 55) < 1e-9);
+});
+
+test("a failed charge-type query does not hide the verified service report", async (t) => {
+  const previous = process.env.BILLING_MODE;
+  process.env.BILLING_MODE = "live";
+  t.after(() => { if (previous === undefined) delete process.env.BILLING_MODE; else process.env.BILLING_MODE = previous; });
+  t.mock.method(console, "error", () => {});
+  t.mock.method(CostExplorerClient.prototype, "send", async (command: { input: { GroupBy: { Key: string }[] } }) => {
+    if (command.input.GroupBy[0].Key === "RECORD_TYPE") throw new Error("boom");
+    return { ResultsByTime: [{ Groups: [line("EC2", 10)] }] } satisfies GetCostAndUsageResponse;
+  });
+  const answer = await directReport({ start: "2026-08-01", end: "2026-09-01" }, { group: "service" }, "all");
+  assert.equal(answer.report!.total, 10);
+  assert.equal(answer.breakdown, undefined);
+  assert.equal(answer.trace.costExplorerRequests, 1);
+});
+
+test("a result larger than the page limit is an error, not a silently partial total", async (t) => {
+  const previous = process.env.BILLING_MODE;
+  process.env.BILLING_MODE = "live";
+  t.after(() => { if (previous === undefined) delete process.env.BILLING_MODE; else process.env.BILLING_MODE = previous; });
+  const calls = t.mock.method(CostExplorerClient.prototype, "send", async () =>
+    ({ ResultsByTime: [{ Groups: [line("EC2", 1)] }], NextPageToken: "more" }) satisfies GetCostAndUsageResponse);
+  await assert.rejects(directReport({ start: "2026-07-01", end: "2026-08-01" }, { group: "service" }, "all"), /page limit/);
+  assert.equal(calls.mock.callCount(), 4);
 });

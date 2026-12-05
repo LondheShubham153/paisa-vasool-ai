@@ -128,3 +128,9 @@ footer { margin-top: 26px; padding: 14px 0 23px; border-top: 1px solid var(--lin
 @media (max-width: 830px) { .jump-ai { display: inline-flex; margin-top: 5px; } }
 
 .basis-help { flex-basis: 100%; margin: 1px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.adjustments { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.adjustments h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.adjustments ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.adjustments li { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+.adjustments li.net { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--line); font-weight: 600; }

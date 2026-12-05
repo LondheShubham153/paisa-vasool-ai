@@ -1,7 +1,8 @@
+import type { GetCostAndUsageResponse } from "@aws-sdk/client-cost-explorer";
 import { BedrockRuntimeClient, ConverseCommand, type Message, type Tool } from "@aws-sdk/client-bedrock-runtime";
-import { billingMode, costMetric, liveConfig } from "./config";
-import { getCostReport, parseCostQuery, resolveBillingMonth } from "./cost-report";
-import type { Answer, ChargeBasis, CostQuery, CostReport, Month } from "./types";
+import { billingMode, costMetric, isErgo, liveConfig } from "./config";
+import { combineReport, getCostReport, parseCostQuery, resolveBillingMonth } from "./cost-report";
+import type { Answer, ChargeBasis, CostMetric, CostQuery, CostReport, Month } from "./types";
 
 const TOOL_NAME = "get_aws_costs";
 const MAX_MODEL_CALLS = 2;
@@ -30,8 +31,27 @@ const costTool: Tool = {
   },
 };
 
-function fixture(month: Month, query: CostQuery, source: Answer["trace"]["source"], basis: ChargeBasis): Answer {
-  const services = [
+type FixtureRow = { label: string; amount: number; quantity?: number; unit?: string };
+
+// Sample figures are fictional. They are shaped like a Cost Explorer response and pass through the same
+// combineReport() as live data, so sample mode exercises the real row cap, credit handling and totals.
+function fixturePage(rows: FixtureRow[], metric: CostMetric): GetCostAndUsageResponse {
+  return {
+    ResultsByTime: [{
+      Estimated: false,
+      Groups: rows.map(({ label, amount, quantity, unit }) => ({
+        Keys: [label],
+        Metrics: {
+          [metric]: { Amount: String(amount), Unit: "USD" },
+          ...(quantity === undefined ? {} : { UsageQuantity: { Amount: String(quantity), Unit: unit } }),
+        },
+      })),
+    }],
+  };
+}
+
+function fixtureServices(month: Month, basis: ChargeBasis): FixtureRow[] {
+  return [
     { label: "Amazon Elastic Compute Cloud - Compute", amount: basis === "usage" ? 239.75 : 143.20 },
     { label: "Amazon Relational Database Service", amount: 66.14 },
     { label: "Amazon Simple Storage Service", amount: 41.12 },
@@ -40,17 +60,40 @@ function fixture(month: Month, query: CostQuery, source: Answer["trace"]["source
     { label: "Amazon Bedrock", amount: 10.38 },
     { label: "Amazon Elastic Container Service for Kubernetes", amount: basis === "usage" ? 190.90 : 5.38 },
   ];
-  const usage = query.group === "usage_type" && query.service === "AmazonCloudWatch"
-    ? [{ label: "DataProcessing-Bytes", amount: 102.30 }, { label: "TimedStorage-ByteHrs", amount: 65.50 }]
-    : [{ label: "BoxUsage", amount: basis === "usage" ? 214.75 : 118.20 }, { label: "CPUCredits", amount: 25.00 }];
-  const rows = (query.group === "service" ? services : usage).sort((a, b) => b.amount - a.amount);
+}
+
+function fixture(month: Month, query: CostQuery, source: Answer["trace"]["source"], basis: ChargeBasis): Answer {
+  const metric = costMetric();
+  const usage: FixtureRow[] = query.group === "usage_type" && query.service === "AmazonCloudWatch"
+    ? [
+      { label: "DataProcessing-Bytes", amount: 102.30, quantity: 204.6, unit: "GB" },
+      { label: "TimedStorage-ByteHrs", amount: 65.50, quantity: 131, unit: "GB-Mo" },
+    ]
+    : [
+      { label: "BoxUsage", amount: basis === "usage" ? 214.75 : 118.20, quantity: basis === "usage" ? 1420 : 780, unit: "Hrs" },
+      { label: "CPUCredits", amount: 25.00, quantity: 310, unit: "vCPU-Hours" },
+    ];
+  const rows = query.group === "usage_type" ? usage : fixtureServices(month, basis);
+  const report: CostReport = { ...combineReport([fixturePage(rows, metric)], month, metric, query, basis), scope: "sample" };
+
+  // Reconcile the service report with the sample's own charge types: Usage less credits equals the all-charges total.
+  let breakdown: CostReport | undefined;
+  if (query.group === "service") {
+    const usageTotal = fixtureServices(month, "usage").reduce((sum, row) => sum + row.amount, 0);
+    const netTotal = fixtureServices(month, "all").reduce((sum, row) => sum + row.amount, 0);
+    const chargeQuery: CostQuery = { group: "charge_type" };
+    breakdown = {
+      ...combineReport([fixturePage([
+        { label: "Usage", amount: usageTotal }, { label: "Credit", amount: netTotal - usageTotal },
+      ], metric)], month, metric, chargeQuery, "all"),
+      scope: "sample",
+    };
+  }
 
   return {
     summary: source === "assistant" ? "This explanation uses the sample figures in the report." : "",
-    report: {
-      month, query, rows, basis, metric: costMetric(), currency: "USD", scope: "sample",
-      total: rows.reduce((total, row) => total + row.amount, 0), estimated: false,
-    },
+    report,
+    breakdown,
     trace: {
       mode: "fixture", source, model: "", modelCalls: 0, inputTokens: 0, outputTokens: 0,
       cache: "unused", costExplorerRequests: 0,
@@ -60,14 +103,29 @@ function fixture(month: Month, query: CostQuery, source: Answer["trace"]["source
 
 export async function directReport(month: Month, query: CostQuery, basis: ChargeBasis): Promise<Answer> {
   if (billingMode() === "fixture") return fixture(month, query, "report", basis);
-  const result = await getCostReport(query, month, costMetric(), AbortSignal.timeout(35_000), basis);
+  const signal = AbortSignal.timeout(35_000);
+  const result = await getCostReport(query, month, costMetric(), signal, basis);
+  let breakdown: CostReport | undefined;
+  let requests = result.requests;
+  if (query.group === "service") {
+    // The charge-type view is what lets a user reconcile credits, tax and subscriptions with the total. A failure
+    // here must not hide the verified service report.
+    try {
+      const types = await getCostReport({ group: "charge_type" }, month, costMetric(), signal, "all");
+      breakdown = types.report;
+      requests += types.requests;
+    } catch (error) {
+      console.error(JSON.stringify({ event: "paisa_breakdown_failed", errorType: error instanceof Error ? error.name : "UnknownError" }));
+    }
+  }
   return {
     summary: "",
     report: result.report,
+    breakdown,
     trace: {
       mode: "live", source: "report", model: "", modelCalls: 0, inputTokens: 0, outputTokens: 0,
-      cache: result.cache, costExplorerRequests: result.requests,
-      estimatedCostUsd: result.report.scope === "primary" ? result.requests * 0.01 : undefined,
+      cache: result.cache, costExplorerRequests: requests,
+      estimatedCostUsd: result.report.scope === "primary" ? requests * 0.01 : undefined,
     },
   };
 }
@@ -165,7 +223,7 @@ export async function ask(question: string, selected?: Month, selectedBasis: Cha
     });
   }
 
-  if (trace.modelCalls === MAX_MODEL_CALLS && modelId === "global.amazon.ergo-1.0" && !process.env.COST_EXPLORER_BILLING_VIEW_ARN) {
+  if (trace.modelCalls === MAX_MODEL_CALLS && isErgo(modelId) && !process.env.COST_EXPLORER_BILLING_VIEW_ARN) {
     trace.estimatedCostUsd = trace.inputTokens / 1_000_000 + trace.outputTokens * 3 / 1_000_000
       + trace.costExplorerRequests * 0.01;
   }
